@@ -131,3 +131,23 @@ class LinkFailures(unittest.TestCase):
             r = logging.LogRecord("realtime._async.client", logging.ERROR, "", 0, msg, None, None)
             collector._demote_connect_retry(r)
             self.assertEqual(r.levelno, level, msg)
+
+
+class SocketDead(unittest.TestCase):
+    """The realtime watchdog's view of a client that may have lost its websocket silently."""
+
+    def client(self, ws=True, close_code=None, listen_done=False):
+        conn = mock.Mock(close_code=close_code) if ws else None
+        return mock.Mock(_ws_connection=conn, _listen_task=mock.Mock(done=lambda: listen_done))
+
+    def test_open_socket_is_alive(self):
+        self.assertFalse(collector.socket_dead(self.client()))
+
+    def test_closed_socket_still_set_is_dead(self):
+        self.assertTrue(collector.socket_dead(self.client(close_code=1000)))
+
+    def test_listen_task_ended_is_dead(self):
+        self.assertTrue(collector.socket_dead(self.client(listen_done=True)))
+
+    def test_no_socket_is_dead(self):
+        self.assertTrue(collector.socket_dead(self.client(ws=False)))

@@ -52,6 +52,13 @@ empty`) and leaves a live socket with no subscription. `_rt_thread` therefore al
 and rebuilds the client, with a report, once the channel has been unjoined `RT_UNJOINED_GRACE_S`. Watching
 `is_connected` alone is what lets it go deaf.
 
+A joined channel does not mean a live socket either: on a clean close (`ConnectionClosedOK`) realtime-py
+ends its listen task silently and its heartbeat swallows the same exception, so `is_connected` and
+`is_joined` both stay true on a closed websocket and nothing is logged. `socket_dead()` reads the
+websocket's `close_code` and the listen task, and the watchdog rebuilds the client when either says it is
+gone (an occurrence, `realtime socket closed under a joined channel`). Without it the Pi sits on the 60s
+backstop and the Mac, 5s behind, takes every command.
+
 ## Two collectors, one dispense
 
 The Pi's collector is the primary; the Mac runs the same script as its fallback (`FEED_DEFER_S` set in

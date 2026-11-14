@@ -99,6 +99,16 @@ class LinkStreak:
             ops.occurrence(f"{self.label} failed (will retry): {e}")
 
 
+def socket_dead(sock) -> bool:
+    """True when the client's websocket is gone though `is_connected` still says yes. realtime-py 2.31
+    ends `_listen` without a word on a clean close (ConnectionClosedOK) and its heartbeat swallows the
+    same exception, leaving `_ws_connection` set and the channel `joined` on a socket that is closed."""
+    ws = getattr(sock, "_ws_connection", None)
+    listen = getattr(sock, "_listen_task", None)
+    return (ws is None or getattr(ws, "close_code", None) is not None
+            or (listen is not None and listen.done()))
+
+
 def _rt_thread() -> None:
     """Realtime waker: set _wake on any feeder_commands INSERT. Reconnects forever; never raises out.
     While unhealthy (lib missing, disconnected, not yet subscribed) the main loop polls at the old
@@ -137,6 +147,11 @@ def _rt_thread() -> None:
                 # state is watched too, and a channel left unjoined past the grace gets a fresh client.
                 unjoined_since = None
                 while sock.is_connected:
+                    if socket_dead(sock):
+                        msg = "realtime socket closed under a joined channel; rebuilding the client"
+                        print(f"[collector] {msg}", flush=True)
+                        ops.occurrence(msg)
+                        break
                     if ch.is_joined:
                         unjoined_since = None
                     elif unjoined_since is None:
