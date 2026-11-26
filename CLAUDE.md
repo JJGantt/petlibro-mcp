@@ -82,11 +82,22 @@ refused, reset, timeout, 5xx), in the loop or the realtime connect, is only repo
 retries by itself; realtime-py's own connect-retry and give-up records are re-levelled to WARNING for the
 same reason. Any other failure is reported at once.
 
-## A rejected local key cannot be refreshed from here right now
+## A rejected local key: fetch the new one from the Tuya cloud
 
 When status() returns `914 Check device key or version` (or `904 Unexpected Payload` under 3.3), the
-feeder has most likely re-provisioned and rotated its local key. The `TUYA_API_*` credentials in
-`.env-petlibro` would fetch the new one from `/v1.0/devices/<id>`, but that call returns
-`28841002 IoT Core service subscription has expired` until the Tuya IoT Platform trial is renewed
-(free, from the Tuya developer console). Without that, the new key has to come from re-pairing or
-another key-extraction route; nothing on the Pi can recover it.
+feeder has re-provisioned and rotated its local key. Re-pairing it onto new Wi-Fi in the PetLibro app
+does this, and it keeps its IP and answers on TCP 6668, so a reachable feeder that rejects the key is
+this case, not a missing feeder. The `TUYA_API_*` credentials in `.env-petlibro` fetch the new key
+from `/v1.0/devices/<id>` (`result.local_key`) into `FEEDER_LOCAL_KEY`, after which both collectors
+need a restart.
+
+That call needs the project's IoT Core service to be active. When it answers `28841002 IoT Core
+service subscription has expired`, the session renews it itself in the Mac's Chrome: platform.tuya.com
+(project `pet-feeder`) > Cloud > IoT Core > View Details > Extend Trial Period. The form asks for an
+extension period (6 months is the longest), developer identity, device count, a project overview and
+a contact name and email. Its Submit needs a click on the button element itself, and a submit that
+went through shows "Your application for extension is being reviewed" on the IoT Core row. Tuya
+reviews it by hand, so the key stays unavailable until it is approved. The $0 "Trial Edition" under
+Subscribe to Resource Pack cannot be bought again once the first trial is used: Buy Now just bounces
+back. The API Explorer uses the same project credentials, so it fails the same way. Signing in hits
+a slider CAPTCHA, which is Jared's to solve through a handoff.
