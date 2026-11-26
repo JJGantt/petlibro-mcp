@@ -330,13 +330,18 @@ def main():
     reported_missed = None
     last_mirror = 0.0   # monotonic epoch start → forces the startup mirror
     loop = LinkStreak("loop")
+    mirror = LinkStreak("device_status mirror")
     while True:
         try:
             fed = process_commands()
             routine = not FEED_DEFER_S and time.monotonic() - last_mirror >= MIRROR_EVERY_S
             if fed or routine:
                 snap = fc.snapshot()
-                fc.mirror_to_supabase(snap)
+                try:
+                    fc.mirror_to_supabase(snap)
+                    mirror.ok()
+                except Exception as e:  # noqa: BLE001 — a missed mirror must not skip the feed record
+                    mirror.fail(e)
                 last_mirror = time.monotonic()
                 if snap.get("online"):
                     schedule = snap.get("schedule", [])

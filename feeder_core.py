@@ -215,7 +215,8 @@ def snapshot() -> dict:
 
 
 def mirror_to_supabase(snap: dict | None = None) -> bool:
-    """Upsert the feeder's state into device_status so the hub tile updates. No-op without a key."""
+    """Upsert the feeder's state into device_status so the hub tile updates. No-op (False) without a
+    key; raises when the write fails, so each caller reports it under its own rules."""
     if not SUPABASE_KEY:
         return False
     import urllib.request
@@ -241,11 +242,8 @@ def mirror_to_supabase(snap: dict | None = None) -> bool:
         data=json.dumps(row).encode(), method="POST",
         headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}",
                  "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates"})
-    try:
-        urllib.request.urlopen(req, timeout=10)
-        return True
-    except Exception:
-        return False
+    urllib.request.urlopen(req, timeout=10)
+    return True
 
 
 def _sb(method: str, path: str, body=None, extra_headers=None):

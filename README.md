@@ -7,6 +7,12 @@ everything talks directly to the feeder on the LAN via tinytuya using its device
 
 - `feeder_core.py` — shared: connect / read / decode schedule / feed / snapshot / mirror-to-Supabase.
 - `petlibro_mcp.py` — FastMCP server `petlibro-feeder`: tools `feed`, `feeder_status`, `food_level`, `get_schedule`.
+  It reports to the ops responder (health/responder) as `<machine>/petlibro-mcp` (machine from
+  `OPS_MACHINE`, else `fly` / `mac` / `pi`): every failed tool call is logged at ERROR by
+  `ReportingFastMCP.call_tool`, since the SDK turns one into an isError result without logging it, and
+  a refusal (feeder unreachable, portions out of range) raises rather than returning text. A feed the
+  log does not confirm, and a failed `device_status` mirror after a feed, are errors too. Nothing may
+  print to stdout: it is the MCP transport.
 - `collector.py` — always-on loop on the Pi (`petlibro-collector.service`), the LAN host. Two jobs:
   execute pending `feeder_commands` rows (the relay behind the hub's "Feed Now" and the data MCP's
   `feed_cats` — Fly can't reach the LAN, so it enqueues and a machine at home dispenses), mirror
@@ -14,7 +20,9 @@ everything talks directly to the feeder on the LAN via tinytuya using its device
   feed, scheduled and manual, into Supabase `feeder_feeds` (data-layer migration 00179).
 - The Mac runs the same collector as the Pi's fallback: launchd `com.jaredgantt.petlibro-collector`,
   from `launchd/` (copy it to `~/Library/LaunchAgents`, then `launchctl bootstrap gui/$(id -u)` it),
-  log `~/Library/Logs/petlibro-collector.log`, reporting as `mac/petlibro-collector`. It answers only
+  log `~/Library/Logs/petlibro-collector.log`, reporting as `mac/petlibro-collector`.
+  `mirror_to_supabase` raises on a failed write; the collector passes that through its own
+  `LinkStreak`, so a link failure is an occurrence until it has lasted `LINK_RAISE_S`. It answers only
   while the Mac is awake and at home.
 
 Tests: `.venv/bin/python -m unittest discover -s tests` (who dispenses a command, and when it must not).
