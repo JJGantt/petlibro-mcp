@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 for k, v in {"FEEDER_DEVICE_ID": "d", "FEEDER_LOCAL_KEY": "k", "FEEDER_IP": "0.0.0.0",
-             "SUPABASE_URL": "http://sb.invalid", "SUPABASE_KEY": ""}.items():
+             "SUPABASE_URL": "http://sb.invalid"}.items():
     os.environ.setdefault(k, v)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import collector  # noqa: E402

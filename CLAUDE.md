@@ -38,7 +38,7 @@ correct. It is rate-limited by `SCAN_COOLDOWN_S` deliberately — an unplugged f
 scan to every call. Keep both properties if you touch it.
 
 Because of that write-back, `.env-petlibro` is state, not just config. It is gitignored and holds the
-device id, local key and Supabase service key.
+device id, local key and the `feeder` Supabase service login (`sbauth.py`).
 
 ## The collector is realtime-driven
 

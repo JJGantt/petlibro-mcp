@@ -32,8 +32,8 @@ LOCAL_KEY = os.environ["FEEDER_LOCAL_KEY"]
 FEEDER_IP = os.environ["FEEDER_IP"]
 VERSION = float(os.environ.get("FEEDER_VERSION", "3.4"))
 
-SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+import sbauth  # noqa: E402 — the Supabase login (sbauth.py), read from the env loaded above
+SUPABASE_URL = sbauth.url()
 
 DP_FEED = "232"
 DP_LAST_FEED = "247"
@@ -138,7 +138,7 @@ def record_feeds(feeds: list, by: str) -> list:
     """Insert feed records into `feeder_feeds`, skipping ones already there (unique kind+fed_at), so
     the same log value can be offered any number of times. Returns the rows newly inserted. Raises on
     a transport error."""
-    if not feeds or not SUPABASE_KEY:
+    if not feeds or not sbauth.configured():
         return []
     rows = [{"kind": f["kind"], "portions": f["portions"], "recorded_by": by,
              "fed_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(f["fed_at"]))} for f in feeds]
@@ -216,8 +216,8 @@ def snapshot() -> dict:
 
 def mirror_to_supabase(snap: dict | None = None) -> bool:
     """Upsert the feeder's state into device_status so the hub tile updates. No-op (False) without a
-    key; raises when the write fails, so each caller reports it under its own rules."""
-    if not SUPABASE_KEY:
+    login; raises when the write fails, so each caller reports it under its own rules."""
+    if not sbauth.configured():
         return False
     import urllib.request
     snap = snap or snapshot()
@@ -240,8 +240,7 @@ def mirror_to_supabase(snap: dict | None = None) -> bool:
     req = urllib.request.Request(
         f"{SUPABASE_URL}/rest/v1/device_status?on_conflict=device",
         data=json.dumps(row).encode(), method="POST",
-        headers={"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}",
-                 "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates"})
+        headers=sbauth.headers({"Content-Type": "application/json", "Prefer": "resolution=merge-duplicates"}))
     urllib.request.urlopen(req, timeout=10)
     return True
 
@@ -249,10 +248,7 @@ def mirror_to_supabase(snap: dict | None = None) -> bool:
 def _sb(method: str, path: str, body=None, extra_headers=None):
     """Minimal Supabase REST call returning parsed JSON (or None). Raises on transport error."""
     import urllib.request
-    headers = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}",
-               "Content-Type": "application/json"}
-    if extra_headers:
-        headers.update(extra_headers)
+    headers = sbauth.headers({"Content-Type": "application/json", **(extra_headers or {})})
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(f"{SUPABASE_URL}/rest/v1/{path}", data=data, method=method, headers=headers)
     with urllib.request.urlopen(req, timeout=10) as r:
@@ -261,9 +257,9 @@ def _sb(method: str, path: str, body=None, extra_headers=None):
 
 
 def fetch_pending_commands() -> list:
-    """Unclaimed pending feeder_commands rows (oldest first). Empty list without a key; raises on a
+    """Unclaimed pending feeder_commands rows (oldest first). Empty list without a login; raises on a
     transport error so the collector's loop reports it."""
-    if not SUPABASE_KEY:
+    if not sbauth.configured():
         return []
     return _sb("GET", "feeder_commands?status=eq.pending&claimed_by=is.null&order=created_at.asc&select=*") or []
 
@@ -278,7 +274,7 @@ def claim_command(cmd_id: str, by: str) -> bool:
 
 def mark_command(cmd_id: str, status: str, result: str = "") -> None:
     """Mark a command row done/failed with the result + execution time."""
-    if not SUPABASE_KEY:
+    if not sbauth.configured():
         return
     body = {"status": status, "result": result[:500],
             "executed_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())}

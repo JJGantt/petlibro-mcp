@@ -32,6 +32,7 @@ import urllib.error
 from datetime import datetime, timedelta, timezone
 
 import feeder_core as fc
+import sbauth
 import ops_report as ops
 
 POLL_BACKSTOP_S = 60   # realtime subscribed — poll is just a missed-event safety net
@@ -134,8 +135,12 @@ def _rt_thread() -> None:
         while True:
             sock = None
             try:
-                sock = AsyncRealtimeClient(f"{fc.SUPABASE_URL}/realtime/v1", fc.SUPABASE_KEY,
+                # The service login's token rides on the socket and is replaced before it expires
+                # (sbauth.token() signs in again near the end), or Realtime closes the channel.
+                sock = AsyncRealtimeClient(f"{fc.SUPABASE_URL}/realtime/v1", sbauth.publishable(),
                                            auto_reconnect=True)
+                tok = await asyncio.to_thread(sbauth.token)
+                await sock.set_auth(tok)
                 await sock.connect()
                 ch = sock.channel("feeder-collector")
                 ch.on_postgres_changes("INSERT", callback=lambda _p: _wake.set(),
@@ -152,6 +157,10 @@ def _rt_thread() -> None:
                         print(f"[collector] {msg}", flush=True)
                         ops.occurrence(msg)
                         break
+                    fresh = await asyncio.to_thread(sbauth.token)
+                    if fresh != tok:
+                        tok = fresh
+                        await sock.set_auth(tok)
                     if ch.is_joined:
                         unjoined_since = None
                     elif unjoined_since is None:
