@@ -110,6 +110,17 @@ def socket_dead(sock) -> bool:
             or (listen is not None and listen.done()))
 
 
+async def refresh_token(sock, ch, tok: str) -> None:
+    """Hand the realtime client a new access token. realtime-py 2.31's set_auth sends it to joined
+    channels, but the channel's join payload keeps the token it subscribed with, and every rejoin
+    (after any socket drop) resends that payload: once the first token has expired the rejoin is
+    refused (InvalidJWTToken) and the channel sits in JOINING until the unjoined watch rebuilds it."""
+    await sock.set_auth(tok)
+    payload = getattr(getattr(ch, "join_push", None), "payload", None)
+    if isinstance(payload, dict) and "access_token" in payload:
+        payload["access_token"] = tok
+
+
 def _rt_thread() -> None:
     """Realtime waker: set _wake on any feeder_commands INSERT. Reconnects forever; never raises out.
     While unhealthy (lib missing, disconnected, not yet subscribed) the main loop polls at the old
@@ -160,7 +171,7 @@ def _rt_thread() -> None:
                     fresh = await asyncio.to_thread(sbauth.token)
                     if fresh != tok:
                         tok = fresh
-                        await sock.set_auth(tok)
+                        await refresh_token(sock, ch, tok)
                     if ch.is_joined:
                         unjoined_since = None
                     elif unjoined_since is None:

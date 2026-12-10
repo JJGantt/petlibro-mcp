@@ -30,7 +30,8 @@ Tests: `.venv/bin/python -m unittest discover -s tests` (who dispenses a command
 Config (device id/key/ip, Supabase URL, publishable key and the `feeder` service login) lives in
 `.env-petlibro` (gitignored). The login (data-layer README § Service logins) reaches only
 `feeder_commands` (read and claim, never insert), `feeder_feeds` and the `cat-feeder` row of
-`device_status`; `sbauth.py` signs in and renews it, the realtime socket included. The IP line
+`device_status`; `sbauth.py` signs in and renews it, the realtime socket included (`collector.refresh_token` also rewrites the channel's join payload,
+which realtime-py resends unchanged on every rejoin). The IP line
 is rewritten in place when the feeder moves, so that file is state as well as config.
 
 Confirmed datapoints: dp232=manual feed (portions, write), dp247=last manual feed, dp237=last scheduled feed, dp233=motor,

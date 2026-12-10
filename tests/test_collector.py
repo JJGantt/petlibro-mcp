@@ -151,3 +151,34 @@ class SocketDead(unittest.TestCase):
 
     def test_no_socket_is_dead(self):
         self.assertTrue(collector.socket_dead(self.client(ws=False)))
+
+
+class RefreshToken(unittest.TestCase):
+    """A rejoin after the first token expires must carry the current token, not the one subscribed with."""
+
+    def test_rejoin_payload_carries_the_new_token(self):
+        import asyncio
+        from realtime import AsyncRealtimeClient
+
+        async def go():
+            sock = AsyncRealtimeClient("ws://sb.invalid/realtime/v1", "pk", auto_reconnect=False)
+            sock.access_token = "old"
+            ch = sock.channel("feeder-collector")
+            ch.on_postgres_changes("INSERT", callback=lambda _p: None, schema="public", table="feeder_commands")
+            sent = []
+
+            async def send(msg):
+                sent.append(msg)
+            sock.send = send
+            sock._ws_connection = object()
+            await ch.subscribe()
+            self.assertEqual(ch.join_push.payload["access_token"], "old")
+            await collector.refresh_token(sock, ch, "new")
+            self.assertEqual(sock.access_token, "new")
+            sent.clear()
+            await ch._rejoin()
+            joins = [m for m in sent if str(getattr(m, "event", "")).endswith("join")]
+            self.assertTrue(joins)
+            self.assertEqual(joins[-1].payload["access_token"], "new")
+
+        asyncio.run(go())
