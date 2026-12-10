@@ -13,6 +13,15 @@ everything talks directly to the feeder on the LAN via tinytuya using its device
   a refusal (feeder unreachable, portions out of range) raises rather than returning text. A feed the
   log does not confirm, and a failed `device_status` mirror after a feed, are errors too. Nothing may
   print to stdout: it is the MCP transport.
+- `serve_http.py` — the shared server: the same tools over streamable HTTP on `127.0.0.1:27193`, one
+  long-running process per machine that every session uses (sessions do not start their own copy),
+  behind the bearer token `PETLIBRO_MCP_TOKEN` in `.env-petlibro`. It reports as `<machine>/petlibro-mcp`
+  and beats every 60s while its own `/healthz` answers. Mac: launchd `com.jaredgantt.petlibro-mcp` from
+  `launchd/`, log `~/Library/Logs/petlibro-mcp.log`. Registered at user scope as
+  `{"type":"http","url":"http://127.0.0.1:27193/mcp","headers":{"Authorization":"Bearer <token>"}}`.
+  A code change reaches sessions when the job restarts (`launchctl kickstart -k`); open sessions answer
+  the restarted server's 404 by initializing again, so a restart breaks none of them. The voice worker
+  still starts its own stdio copy.
 - `collector.py` — always-on loop on the Pi (`petlibro-collector.service`), the LAN host. Two jobs:
   execute pending `feeder_commands` rows (the relay behind the hub's "Feed Now" and the data MCP's
   `feed_cats` — Fly can't reach the LAN, so it enqueues and a machine at home dispenses), mirror
@@ -25,7 +34,8 @@ everything talks directly to the feeder on the LAN via tinytuya using its device
   `LinkStreak`, so a link failure is an occurrence until it has lasted `LINK_RAISE_S`. It answers only
   while the Mac is awake and at home.
 
-Tests: `.venv/bin/python -m unittest discover -s tests` (who dispenses a command, and when it must not).
+Tests: `.venv/bin/python -m unittest discover -s tests` (who dispenses a command, and when it must not;
+the shared server's token gate, `/healthz` and Host check).
 
 Config (device id/key/ip, Supabase URL, publishable key and the `feeder` service login) lives in
 `.env-petlibro` (gitignored). The login (data-layer README § Service logins) reaches only
