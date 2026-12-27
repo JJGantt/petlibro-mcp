@@ -17,8 +17,9 @@ Two jobs in one loop:
 
 The Pi is the primary. The Mac runs the same script with FEED_DEFER_S set: it leaves a command alone
 until it is that old, so while the Pi is up the Pi has always claimed it first. A command the Mac does
-claim means the Pi is not answering, which it reports as an error. The fallback mirrors only after a
-feed of its own, so the Pi stays the one writer of the routine mirror.
+claim means the Pi is not answering, which it reports as an error. The Pi is also the one writer of the
+routine mirror; when that mirror has not moved for TAKEOVER_S the fallback stands in for jobs 2 and 3
+until the Pi writes it again (Upkeep), since a feed nobody records is gone at the next one.
 """
 
 import asyncio
@@ -58,6 +59,12 @@ LISTEN_BACKOFF_MAX_S = 300
 # A scheduled slot with no scheduled feed logged this long after it is reported as missed. A cycle
 # takes ~25s and dp 237 is stamped about 10s after the slot.
 MISSED_GRACE_S = 600
+
+# The fallback stands in for the primary's upkeep once the mirror is this old (five missed writes).
+TAKEOVER_S = 600
+# A row claimed this long after it was written and still pending was dropped by a collector that died: no
+# claim is taken past MAX_AGE_S, and a feed takes about a minute.
+ABANDONED_S = MAX_AGE_S + 180
 
 MACHINE = os.environ.get("COLLECTOR_MACHINE", "pi")
 FEED_DEFER_S = float(os.environ.get("FEED_DEFER_S", "0"))   # >0 makes this the fallback
@@ -130,6 +137,7 @@ def _rt_thread() -> None:
         from realtime import AsyncRealtimeClient
     except Exception as e:  # noqa: BLE001 — missing lib must not break feeding; just poll
         print(f"[collector] realtime unavailable ({e}); polling every {POLL_DEGRADED_S}s", flush=True)
+        ops.report(f"realtime library unavailable, polling every {POLL_DEGRADED_S}s instead: {e}")
         return
 
     streak = LinkStreak("realtime connect")
@@ -275,17 +283,41 @@ def _age_s(c: dict) -> float:
     return (datetime.now(timezone.utc) - created).total_seconds()
 
 
+_unmarked: dict = {}   # command id -> (status, result) whose row could not be written yet
+
+
+def finish(cmd_id: str, status: str, result: str) -> None:
+    """Record how a command ended. The feed has already happened or not, so a failed write never changes
+    the answer: it is kept and written on a later pass, never replaced by `failed`."""
+    try:
+        fc.mark_command(cmd_id, status, result)
+        _unmarked.pop(cmd_id, None)
+    except Exception as e:  # noqa: BLE001 — retried by the next pass
+        if cmd_id not in _unmarked:
+            ops.report(f"feed command {cmd_id} ended {status} but its row could not be written, retrying: {e}")
+        _unmarked[cmd_id] = (status, result)
+
+
 def process_commands() -> bool:
     """Claim and execute pending feed commands. Returns True if this collector fed at least once."""
     fed = False
+    for cmd_id, (status, result) in list(_unmarked.items()):
+        finish(cmd_id, status, result)
     for c in fc.fetch_pending_commands():
         age = _age_s(c)
+        if c.get("claimed_by"):
+            # Someone's already: never dispensed again, only closed once whoever took it is plainly gone.
+            if age > ABANDONED_S and c["id"] not in _unmarked and fc.mark_command(
+                    c["id"], "failed", f"claimed by {c['claimed_by']}, which never finished it: it may have been dispensed"):
+                ops.report(f"feed command {c['id']} was claimed by {c['claimed_by']} and never finished; "
+                           "it may or may not have been dispensed")
+            continue
         if age < FEED_DEFER_S:
             continue   # the Pi's to take; the next pass looks again
         if not fc.claim_command(c["id"], CLAIMANT):
             continue   # another collector has it
         if age > MAX_AGE_S:
-            fc.mark_command(c["id"], "failed", f"expired: {int(age)}s old when claimed")
+            finish(c["id"], "failed", f"expired: {int(age)}s old when claimed")
             ops.report(f"feed command {c['id']} expired unanswered after {int(age)}s; not dispensed")
             continue
         if not FEED_DEFER_S and age > LATE_S:
@@ -293,23 +325,117 @@ def process_commands() -> bool:
         if FEED_DEFER_S:
             ops.report(f"feed command {c['id']} unclaimed after {int(age)}s: dispensing from the {MACHINE}, the Pi is not")
         if c.get("action") != "feed":
-            fc.mark_command(c["id"], "failed", f"unknown action {c.get('action')!r}")
+            finish(c["id"], "failed", f"unknown action {c.get('action')!r}")
+            ops.report(f"feed command {c['id']} has an unknown action {c.get('action')!r}")
             continue
-        portions = int(c.get("portions") or 1)
-        portions = max(1, min(12, portions))
         try:
+            portions = max(1, min(12, int(c.get("portions") or 1)))
             res = fc.feed(portions)
-            status = "done" if res.get("confirmed") else "failed"
-            fc.mark_command(c["id"], status, json.dumps(res))
-            fed = True
-            print(f"[collector] fed {portions} via command {c['id']} -> {status}", flush=True)
-            if status == "failed":
-                ops.report(f"feed not confirmed by the feeder: {json.dumps(res)[:300]}")
+        except fc.NotSent as e:
+            finish(c["id"], "failed", f"nothing was dispensed: {e}")
+            ops.report(f"feed command {c['id']} not dispensed from the {MACHINE}: {e}")
+            continue
         except Exception as e:  # noqa: BLE001
-            fc.mark_command(c["id"], "failed", str(e))
+            finish(c["id"], "failed", f"{type(e).__name__}: {e}; it may have been dispensed")
             print(f"[collector] feed command {c['id']} error: {e}", flush=True)
             ops.report(e)
+            fed = True   # it may have fed: read the feeder's log now rather than at the next mirror
+            continue
+        fed = True
+        if res.get("confirmed"):
+            finish(c["id"], "done", json.dumps(res))
+            if res.get("portions") != portions:
+                ops.report(f"feed command {c['id']} asked for {portions} portions, the feeder logged {res.get('portions')}")
+        else:
+            why = ("the motor ran but the feeder logged no feed: it may have been dispensed" if res.get("started")
+                   else "sent, but the feeder showed no sign of it")
+            finish(c["id"], "failed", f"unconfirmed: {why}")
+            ops.report(f"feed not confirmed by the feeder: {json.dumps(res)[:300]}")
+        print(f"[collector] fed {portions} via command {c['id']} -> {res}", flush=True)
     return fed
+
+
+class Upkeep:
+    """Jobs 2 and 3 on each pass of the loop: the routine mirror, the feed record and the missed-slot
+    check. The primary always does them; the fallback only while the primary's mirror stands still."""
+
+    def __init__(self):
+        # A slot whose grace had not run out at the start is still judged: the feeder's own log, read
+        # first, says whether it was fed, so a restart just after a slot does not skip its check.
+        self.since = datetime.now() - timedelta(seconds=MISSED_GRACE_S)
+        self.schedule: list = []
+        self.reported_missed = None
+        self.reported_no_schedule = False
+        self.last = None          # monotonic time of the last routine pass; None forces the first
+        self.standing_in = False
+        self.own_stamp = None     # updated_at this fallback itself wrote, which is not the primary's
+        self.mirror = LinkStreak("device_status mirror")
+
+    def primary_silent(self) -> bool:
+        stamp = fc.mirrored_at()
+        if stamp is None:
+            return True
+        at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        # Our own write is no sign of the primary, but only once standing in: a mirror after a single feed
+        # of ours lands between two of the primary's.
+        if self.standing_in and at == self.own_stamp:
+            return True
+        return (datetime.now(timezone.utc) - at).total_seconds() > TAKEOVER_S
+
+    def run(self, fed: bool) -> None:
+        due = self.last is None or time.monotonic() - self.last >= MIRROR_EVERY_S
+        fresh = True   # the primary judges slots on every pass; the fallback only on a read it just made
+        if not (fed or due):
+            if FEED_DEFER_S:
+                return
+        else:
+            self.last = time.monotonic()
+            started_standing = False
+            if FEED_DEFER_S and not fed:
+                silent = self.primary_silent()
+                started_standing = silent and not self.standing_in
+                if self.standing_in and not silent:
+                    print("[collector] the primary is mirroring again; standing down", flush=True)
+                self.standing_in = silent
+                if not silent:
+                    return
+            snap = fc.snapshot()
+            fresh = bool(snap.get("online"))
+            if started_standing:
+                ops.report(f"the feeder's mirror has not moved for {TAKEOVER_S // 60} min, so the Pi's collector is "
+                           f"not running: the {MACHINE} is recording feeds and checking slots"
+                           + ("" if fresh else ", but it cannot reach the feeder either"))
+            # The fallback leaves home; a feeder it cannot see is not an offline feeder.
+            if fresh or not FEED_DEFER_S:
+                try:
+                    stamp = fc.mirror_to_supabase(snap)
+                    if FEED_DEFER_S and stamp:
+                        self.own_stamp = datetime.fromisoformat(stamp)
+                    self.mirror.ok()
+                except Exception as e:  # noqa: BLE001 — a missed mirror must not skip the feed record
+                    self.mirror.fail(e)
+            if fresh:
+                if snap.get("schedule") is not None:
+                    self.schedule = snap["schedule"]
+                    self.check_schedule()
+                record(snap.get("feeds", []))
+        if not FEED_DEFER_S or (self.standing_in and fresh):
+            self.check_slots()
+
+    def check_schedule(self) -> None:
+        """An empty or fully disabled schedule has no slot to miss, so it is reported itself, once."""
+        if any(e.get("enabled") for e in self.schedule):
+            self.reported_no_schedule = False
+        elif not self.reported_no_schedule:
+            self.reported_no_schedule = True
+            ops.report("the feeder has no enabled feeding schedule: nothing will be dispensed on its own")
+
+    def check_slots(self) -> None:
+        slot = missed_slot(self.schedule, _last_scheduled, self.since, datetime.now())
+        if slot and slot != self.reported_missed:
+            self.reported_missed = slot
+            ops.report(f"scheduled feed at {slot:%Y-%m-%d %H:%M} not logged by the feeder "
+                       f"{MISSED_GRACE_S // 60} min later")
 
 
 def _demote_connect_retry(record: logging.LogRecord) -> bool:
@@ -343,35 +469,13 @@ def main():
     global _record_streak
     _record_streak = LinkStreak("feed record")
     threading.Thread(target=_rt_thread, daemon=True).start()
-    if not FEED_DEFER_S:   # the primary records feeds; the fallback's own feeds land via its mirror
+    if not FEED_DEFER_S:   # the fallback records from its mirror read instead, only while it stands in
         threading.Thread(target=_feed_listener, daemon=True).start()
-    started = datetime.now()
-    schedule: list = []
-    reported_missed = None
-    last_mirror = 0.0   # monotonic epoch start → forces the startup mirror
+    upkeep = Upkeep()
     loop = LinkStreak("loop")
-    mirror = LinkStreak("device_status mirror")
     while True:
         try:
-            fed = process_commands()
-            routine = not FEED_DEFER_S and time.monotonic() - last_mirror >= MIRROR_EVERY_S
-            if fed or routine:
-                snap = fc.snapshot()
-                try:
-                    fc.mirror_to_supabase(snap)
-                    mirror.ok()
-                except Exception as e:  # noqa: BLE001 — a missed mirror must not skip the feed record
-                    mirror.fail(e)
-                last_mirror = time.monotonic()
-                if snap.get("online"):
-                    schedule = snap.get("schedule", [])
-                    record(snap.get("feeds", []))
-            if not FEED_DEFER_S:
-                slot = missed_slot(schedule, _last_scheduled, started, datetime.now())
-                if slot and slot != reported_missed:
-                    reported_missed = slot
-                    ops.report(f"scheduled feed at {slot:%Y-%m-%d %H:%M} not logged by the feeder "
-                               f"{MISSED_GRACE_S // 60} min later")
+            upkeep.run(process_commands())
             loop.ok()
         except Exception as e:  # noqa: BLE001 — never let the loop die
             loop.fail(e)

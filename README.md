@@ -22,7 +22,7 @@ everything talks directly to the feeder on the LAN via tinytuya using its device
   A code change reaches sessions when the job restarts (`launchctl kickstart -k`); open sessions answer
   the restarted server's 404 by initializing again, so a restart breaks none of them. The voice worker
   still starts its own stdio copy.
-- `collector.py` — always-on loop on the Pi (`petlibro-collector.service`), the LAN host. Two jobs:
+- `collector.py` — always-on loop on the Pi (`petlibro-collector.service`), the LAN host. Its jobs:
   execute pending `feeder_commands` rows (the relay behind the hub's "Feed Now" and the data MCP's
   `feed_cats` — Fly can't reach the LAN, so it enqueues and a machine at home dispenses), mirror
   feeder state into Supabase `device_status` (device='cat-feeder') for the hub tile, and record every
@@ -32,9 +32,11 @@ everything talks directly to the feeder on the LAN via tinytuya using its device
   log `~/Library/Logs/petlibro-collector.log`, reporting as `mac/petlibro-collector`.
   `mirror_to_supabase` raises on a failed write; the collector passes that through its own
   `LinkStreak`, so a link failure is an occurrence until it has lasted `LINK_RAISE_S`. It answers only
-  while the Mac is awake and at home.
+  while the Mac is awake and at home. While the Pi's mirror stands still it also mirrors, records feeds and
+  checks scheduled slots (CLAUDE.md § Two collectors, one dispense).
 
-Tests: `.venv/bin/python -m unittest discover -s tests` (who dispenses a command, and when it must not;
+Tests: `.venv/bin/python -m unittest discover -s tests` (what counts as fed, and that one request is one
+feed command; who dispenses a command, and when it must not; who records feeds and judges missed slots;
 the shared server's token gate, `/healthz` and Host check).
 
 Config (device id/key/ip, Supabase URL, publishable key and the `feeder` service login) lives in

@@ -28,7 +28,19 @@ alongside the one `feed()` opens) and the feeder pushes each new log value on it
 offers the same values again as the backstop, and the table's unique (kind, fed_at) makes every repeat a
 no-op. So a dropped socket loses nothing unless two feeds of one kind land inside a single gap. A
 scheduled slot with no scheduled feed logged `MISSED_GRACE_S` after it is reported to the ops responder.
-Only the primary records and judges slots.
+The primary records and judges slots; the fallback does both only while standing in (§ Two collectors).
+
+## Fed means the feeder logged it
+
+`feed()` answers `confirmed` only when 247 shows a new feed of at least one portion. The motor seen
+running is not a feed (a jam starts it too), so that ends as `failed`, worded as possibly dispensed. It
+reads the last feed first and sends nothing (`NotSent`) when it cannot: without that baseline an old log
+entry would pass for the new feed. The command goes out once: tinytuya re-sends a payload whose answer
+times out, up to `socketRetryLimit` times, and the feeder does not dedupe, so `feed()` sets the limit to 0
+around the send. All of it ends inside the 75s the data MCP and the hub wait for an answer; keep it so.
+
+Once `feed()` has returned, a row that cannot be written is retried with the same answer (`_unmarked`),
+never turned into `failed`, which would invite a second feed.
 
 ## DHCP moves the feeder, and it fails silently
 
@@ -66,12 +78,19 @@ its launchd plist, `COLLECTOR_MACHINE=mac`). Every command is **claimed** (`clai
 only one caller can win) before it is dispensed, and the fallback leaves a command alone until it is
 `FEED_DEFER_S` old, so while the Pi is up the Mac finds every row taken. A row the Mac wins is reported
 as an error, because it means the Pi is not answering. Dispensing without the claim, or a second
-collector without the defer, is a double feed. A command older than `MAX_AGE_S` is failed instead of
+collector without the defer, is a double feed. A row claimed and still pending `ABANDONED_S` later belonged
+to a collector that died holding it: either collector closes it as failed and reports it, and neither
+dispenses it, since it may already have been. A command older than `MAX_AGE_S` is failed instead of
 dispensed, so a feed queued while both are down never lands hours later on top of the next one. A command
 the Pi first sees more than `LATE_S` after it was written came by the backstop poll, not realtime, and
 is reported, since a deaf subscription otherwise looks healthy. A
 restart of the Pi's unit is needed after pulling a collector change (`sudo systemctl restart
 petlibro-collector`); launchd `kickstart -k` for the Mac's.
+
+The routine mirror is the Pi's sign of life for the other jobs. When `device_status.updated_at` has not
+moved for `TAKEOVER_S`, the fallback mirrors, records feeds and judges slots until the Pi writes it again
+(`Upkeep`), and reports that it took over. It writes nothing when it cannot reach the feeder: the Mac
+leaves home, and its view is not evidence that the feeder is offline.
 
 It runs as `petlibro-collector.service` on the Pi, and `pi-ops` watches that unit. A failed or
 unconfirmed feed and any loop error go to the ops responder (health/responder) through

@@ -21,14 +21,26 @@ def row(age_s, id="c1", portions=1):
 
 
 class ProcessCommands(unittest.TestCase):
-    def run_with(self, rows, *, defer=0, claim=True, confirmed=True):
+    def setUp(self):
+        self.mark_fails = 0
+        collector._unmarked.clear()
+        self.addCleanup(collector._unmarked.clear)
+
+    def mark(self, i, s, r=""):
+        if self.mark_fails:
+            self.mark_fails -= 1
+            raise OSError("no route")
+        self.marks.append((i, s))
+        return True
+
+    def run_with(self, rows, *, defer=0, claim=True, confirmed=True, raises=None):
         self.marks, self.reports = [], []
-        self.feed = mock.Mock(return_value={"confirmed": confirmed})
+        self.feed = mock.Mock(return_value={"confirmed": confirmed, "portions": 1}, side_effect=raises)
         with mock.patch.object(collector, "FEED_DEFER_S", defer), \
              mock.patch.object(collector.fc, "fetch_pending_commands", return_value=rows), \
              mock.patch.object(collector.fc, "claim_command", return_value=claim), \
              mock.patch.object(collector.fc, "feed", self.feed), \
-             mock.patch.object(collector.fc, "mark_command", lambda i, s, r="": self.marks.append((i, s))), \
+             mock.patch.object(collector.fc, "mark_command", self.mark), \
              mock.patch.object(collector.ops, "report", lambda m, **k: self.reports.append(str(m))):
             return collector.process_commands()
 
@@ -74,8 +86,168 @@ class ProcessCommands(unittest.TestCase):
         self.feed.assert_called_once_with(12)
 
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_a_feed_whose_answer_could_not_be_written_is_never_called_failed_or_fed_again(self):
+        self.mark_fails = 1
+        self.assertTrue(self.run_with([row(1)]))
+        self.assertEqual(self.marks, [])
+        self.assertEqual(len(self.reports), 1)
+        self.assertFalse(self.run_with([{**row(2), "claimed_by": "pi"}]))
+        self.feed.assert_not_called()
+        self.assertEqual(self.marks, [("c1", "done")])
+
+    def test_a_claim_nobody_finished_is_closed_and_reported_never_dispensed(self):
+        self.assertFalse(self.run_with([{**row(collector.ABANDONED_S + 5), "claimed_by": "pi"}], defer=5))
+        self.feed.assert_not_called()
+        self.assertEqual(self.marks, [("c1", "failed")])
+        self.assertTrue(any("never finished" in r for r in self.reports))
+
+    def test_a_claim_still_in_progress_is_left_alone(self):
+        self.assertFalse(self.run_with([{**row(60), "claimed_by": "pi"}], defer=5))
+        self.feed.assert_not_called()
+        self.assertEqual((self.marks, self.reports), ([], []))
+
+    def test_an_unreachable_feeder_fails_the_command_as_not_dispensed(self):
+        self.assertFalse(self.run_with([row(1)], raises=collector.fc.NotSent("no answer")))
+        self.assertEqual(self.marks, [("c1", "failed")])
+        self.assertTrue(any("not dispensed" in r for r in self.reports))
+
+
+T0 = datetime(2026, 11, 3, 8, 0, tzinfo=timezone.utc)
+SCHEDULE = [{"hour": h, "minute": 0, "mask": 0x7F, "enabled": True} for h in (0, 4, 8, 12, 16, 20)]
+
+
+class UpkeepRules(unittest.TestCase):
+    """Who mirrors, records feeds and judges slots: the primary always, the fallback only while the
+    primary's mirror stands still."""
+
+    def setUp(self):
+        self.now, self.mono = [T0], [10_000.0]
+        self.reports, self.recorded, self.mirrored = [], [], []
+        self.stamp = T0.isoformat()        # device_status.updated_at
+        self.snap = {"online": True, "schedule": SCHEDULE, "feeds": [{"kind": "scheduled", "portions": 1, "fed_at": 1}]}
+
+        now = self.now
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now[0] if tz else now[0].replace(tzinfo=None)
+
+        def mirror(_snap):
+            self.stamp = self.now[0].isoformat()
+            self.mirrored.append(self.stamp)
+            return self.stamp
+
+        for p in (mock.patch.object(collector, "datetime", Clock),
+                  mock.patch.object(collector.time, "monotonic", lambda: self.mono[0]),
+                  mock.patch.object(collector.fc, "mirrored_at", lambda: self.stamp),
+                  mock.patch.object(collector.fc, "snapshot", lambda: self.snap),
+                  mock.patch.object(collector.fc, "mirror_to_supabase", mirror),
+                  mock.patch.object(collector, "record", self.recorded.append),
+                  mock.patch.object(collector, "_last_scheduled", 0),
+                  mock.patch.object(collector.ops, "report", lambda m, **k: self.reports.append(str(m)))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def later(self, seconds):
+        self.now[0] += timedelta(seconds=seconds)
+        self.mono[0] += seconds
+
+    def fallback(self):
+        p = mock.patch.object(collector, "FEED_DEFER_S", 5)
+        p.start()
+        self.addCleanup(p.stop)
+        return collector.Upkeep()
+
+    def fed_through(self, hour):
+        collector._last_scheduled = datetime(2026, 11, 3, hour, 0, 30).timestamp()
+
+    def test_fallback_does_nothing_while_the_primary_mirrors(self):
+        up = self.fallback()
+        for _ in range(5):
+            self.stamp = self.now[0].isoformat()
+            up.run(False)
+            self.later(130)
+        self.assertEqual((self.mirrored, self.recorded, self.reports), ([], [], []))
+
+    def test_fallback_stands_in_when_the_mirror_stops_and_reports_it_once(self):
+        up = self.fallback()
+        self.fed_through(8)
+        self.later(collector.TAKEOVER_S + 1)
+        for _ in range(6):
+            up.run(False)
+            self.later(130)
+        self.assertEqual((len(self.mirrored), len(self.recorded)), (6, 6))
+        self.assertEqual(len(self.reports), 1)
+
+    def test_fallback_judges_missed_slots_while_standing_in(self):
+        up = self.fallback()
+        self.fed_through(8)
+        self.later(4 * 3600 + collector.MISSED_GRACE_S + 60)   # past 12:00, nothing logged since 08:00
+        up.run(False)
+        self.assertTrue(any("12:00 not logged" in r for r in self.reports))
+
+    def test_fallback_stands_down_when_the_primary_writes_again(self):
+        up = self.fallback()
+        self.fed_through(8)
+        self.later(collector.TAKEOVER_S + 1)
+        up.run(False)
+        self.later(130)
+        self.stamp = (self.now[0] - timedelta(seconds=3)).isoformat()
+        up.run(False)
+        self.later(130)
+        self.stamp = self.now[0].isoformat()
+        up.run(False)
+        self.assertEqual(len(self.mirrored), 1)
+
+    def test_one_feed_by_the_fallback_is_not_a_takeover(self):
+        up = self.fallback()
+        up.run(True)
+        self.assertEqual(len(self.recorded), 1)
+        self.later(130)
+        up.run(False)
+        self.assertEqual((len(self.mirrored), self.reports), (1, []))
+
+    def test_fallback_away_from_home_never_writes_the_feeder_offline(self):
+        up = self.fallback()
+        self.snap = {"online": False}
+        self.later(collector.TAKEOVER_S + 1)
+        up.run(False)
+        self.assertEqual((self.mirrored, self.recorded), ([], []))
+        self.assertEqual(len(self.reports), 1)
+
+    def test_primary_mirrors_an_offline_feeder(self):
+        self.snap = {"online": False}
+        collector.Upkeep().run(False)
+        self.assertEqual(len(self.mirrored), 1)
+
+    def test_a_restart_inside_a_slots_grace_still_judges_it(self):
+        self.later(300)                       # 08:05, and the 08:00 feed never happened
+        self.fed_through(4)
+        up = collector.Upkeep()
+        up.run(False)
+        self.assertEqual(self.reports, [])
+        self.later(collector.MISSED_GRACE_S)
+        up.run(False)
+        self.assertTrue(any("08:00 not logged" in r for r in self.reports))
+
+    def test_a_read_without_the_schedule_keeps_the_last_one(self):
+        self.fed_through(8)
+        up = collector.Upkeep()
+        up.run(False)
+        self.snap = {**self.snap, "schedule": None}
+        self.later(4 * 3600 + collector.MISSED_GRACE_S + 60)
+        up.run(False)
+        self.assertTrue(any("12:00 not logged" in r for r in self.reports))
+
+    def test_a_schedule_with_nothing_enabled_is_reported_once(self):
+        self.snap["schedule"] = [{**SCHEDULE[0], "enabled": False}]
+        up = collector.Upkeep()
+        for _ in range(3):
+            up.run(False)
+            self.later(130)
+        self.assertEqual(len(self.reports), 1)
+        self.assertIn("no enabled feeding schedule", self.reports[0])
 
 
 class LinkFailures(unittest.TestCase):
@@ -182,3 +354,7 @@ class RefreshToken(unittest.TestCase):
             self.assertEqual(joins[-1].payload["access_token"], "new")
 
         asyncio.run(go())
+
+
+if __name__ == "__main__":
+    unittest.main()

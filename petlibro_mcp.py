@@ -77,7 +77,7 @@ def feed(portions: int = 1) -> str:
         log.error("device_status mirror after a feed failed: %s: %s", type(e).__name__, e, exc_info=True)
     if res["confirmed"]:
         return f"Fed {res['portions']} portion(s). ✅"
-    log.error("feed of %d portion(s) sent but not confirmed by the feed log", portions)
+    log.error("feed of %d portion(s) sent but not confirmed by the feed log (%s)", portions, json.dumps(res))
     return ("Sent the feed command but couldn't confirm it from the feed log — "
             "check the bowl; the feeder may have been mid-cycle or briefly offline.")
 
