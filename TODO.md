@@ -8,3 +8,6 @@
 
 - A scheduled feed missed while the Pi is down and the Mac is asleep or away is reported when a collector next
   runs, and only if it was the latest slot by then: the feeder keeps no older feed to judge the others by.
+- When the Pi dies in the middle of a feed, the Mac takes the next command only once that feed's claim is `BUSY_S` +
+  `BUSY_GRACE_S` old (75s), about when the caller stops waiting. The caller is told it may still dispense, and it does.
+  Taking it sooner needs proof the Pi has died, such as its `worker_presence` beat, rather than time alone.
