@@ -12,6 +12,9 @@ for k, v in {"FEEDER_DEVICE_ID": "d", "FEEDER_LOCAL_KEY": "k", "FEEDER_IP": "0.0
              "SUPABASE_URL": "http://sb.invalid"}.items():
     os.environ.setdefault(k, v)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import ops_report  # noqa: E402
+
+ops_report._off = True  # a test's failures are not the service's: nothing here goes to the live responder
 import collector  # noqa: E402
 
 
