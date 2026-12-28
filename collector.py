@@ -367,6 +367,7 @@ class Upkeep:
         self.schedule: list = []
         self.reported_missed = None
         self.reported_no_schedule = False
+        self.reported_food = None  # the hopper level last reported, None once it reads full again
         self.last = None          # monotonic time of the last routine pass; None forces the first
         self.standing_in = False
         self.own_stamp = None     # updated_at this fallback itself wrote, which is not the primary's
@@ -434,6 +435,7 @@ class Upkeep:
                 if snap.get("schedule") is not None:
                     self.schedule = snap["schedule"]
                     self.check_schedule()
+                self.check_food(snap.get("food_level"))
                 record(snap.get("feeds", []))
         if not FEED_DEFER_S or (self.standing_in and fresh):
             self.check_slots()
@@ -445,6 +447,17 @@ class Upkeep:
         elif not self.reported_no_schedule:
             self.reported_no_schedule = True
             ops.report("the feeder has no enabled feeding schedule: nothing will be dispensed on its own")
+
+    def check_food(self, level) -> None:
+        """Anything but `full` is reported, once per level: the names of the lower levels are not known, so
+        none is waited for. A read without the level says nothing about the hopper."""
+        if level in (None, "", "unknown"):
+            return
+        if level == "full":
+            self.reported_food = None
+        elif level != self.reported_food:
+            self.reported_food = level
+            ops.report(f"the feeder's hopper reads {level!r}, not full: it needs food")
 
     def check_slots(self) -> None:
         slot = missed_slot(self.schedule, _last_scheduled, self.since, datetime.now())

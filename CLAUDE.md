@@ -32,6 +32,9 @@ The primary records and judges slots; the fallback does both only while standing
 A collector's start judges from the last mirror anyone wrote (`Upkeep.look_back`), so a slot that passed while
 none was running is judged then. Only the latest passed slot can be: the feeder keeps no older feed.
 
+The same read carries the hopper level (241). Any value but `full` is reported once until it reads `full`
+again (`Upkeep.check_food`). `full` is the only value seen so far, so the lower ones' names are not known.
+
 ## Fed means the feeder logged it
 
 `feed()` answers `confirmed` only when 247 shows a new feed of at least one portion. The motor seen

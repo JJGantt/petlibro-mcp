@@ -5,8 +5,6 @@
   let the fallback take it. The timing is what makes it more than a release: `NotSent` can take over a minute to
   come (three reads, a network scan, three more), and the hub and the data MCP stop waiting at 75s, so the Mac's
   feed would land after the caller was told it failed, inviting a second one. `NotSent` has to come sooner first.
-- **Nothing alerts on an empty hopper.** `food_level` (dp 241) is mirrored to `device_status` and no
-  notification reads it.
 - **No CI workflow**: the tests run by hand.
 
 - A scheduled feed missed while the Pi is down and the Mac is asleep or away is reported when a collector next

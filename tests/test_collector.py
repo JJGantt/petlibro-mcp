@@ -265,6 +265,17 @@ class UpkeepRules(unittest.TestCase):
         up.run(False)
         self.assertTrue(any("12:00 not logged" in r for r in self.reports))
 
+    def test_a_hopper_that_is_not_full_is_reported_once_until_it_is_refilled(self):
+        self.fed_through(8)
+        up = collector.Upkeep()
+        counts = []
+        for level in ("full", "low", "low", "unknown", None, "low", "full", "low"):
+            self.snap = {**self.snap, "food_level": level}
+            up.run(False)
+            self.later(collector.MIRROR_EVERY_S + 1)
+            counts.append(len(self.reports))
+        self.assertEqual(counts, [0, 1, 1, 1, 1, 1, 1, 2])
+
     def test_a_schedule_with_nothing_enabled_is_reported_once(self):
         self.snap["schedule"] = [{**SCHEDULE[0], "enabled": False}]
         up = collector.Upkeep()
