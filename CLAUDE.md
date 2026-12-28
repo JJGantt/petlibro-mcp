@@ -29,6 +29,8 @@ offers the same values again as the backstop, and the table's unique (kind, fed_
 no-op. So a dropped socket loses nothing unless two feeds of one kind land inside a single gap. A
 scheduled slot with no scheduled feed logged `MISSED_GRACE_S` after it is reported to the ops responder.
 The primary records and judges slots; the fallback does both only while standing in (§ Two collectors).
+A collector's start judges from the last mirror anyone wrote (`Upkeep.look_back`), so a slot that passed while
+none was running is judged then. Only the latest passed slot can be: the feeder keeps no older feed.
 
 ## Fed means the feeder logged it
 

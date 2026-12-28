@@ -231,6 +231,31 @@ class UpkeepRules(unittest.TestCase):
         up.run(False)
         self.assertTrue(any("08:00 not logged" in r for r in self.reports))
 
+    def started_after_an_outage(self, last_fed_hour):
+        """A collector starting at 14:00 when nothing has mirrored since 08:00."""
+        self.now[0] = datetime(2026, 11, 3, 8, 0).astimezone()
+        self.stamp = self.now[0].isoformat()
+        self.fed_through(last_fed_hour)
+        self.later(6 * 3600)
+        up = collector.Upkeep()
+        up.run(False)
+        return up
+
+    def test_a_slot_missed_while_no_collector_ran_is_reported_at_the_next_start(self):
+        self.started_after_an_outage(8)
+        self.assertTrue(any("12:00 not logged" in r for r in self.reports))
+
+    def test_a_slot_fed_while_no_collector_ran_reports_nothing(self):
+        self.started_after_an_outage(12)
+        self.assertEqual(self.reports, [])
+
+    def test_a_start_that_cannot_read_the_last_mirror_still_mirrors(self):
+        with mock.patch.object(collector.fc, "mirrored_at", mock.Mock(side_effect=OSError("no route"))), \
+             mock.patch.object(collector.ops, "occurrence", mock.Mock()):
+            up = self.started_after_an_outage(12)
+        self.assertEqual(len(self.mirrored), 1)
+        self.assertFalse(up.looked_back)
+
     def test_a_read_without_the_schedule_keeps_the_last_one(self):
         self.fed_through(8)
         up = collector.Upkeep()

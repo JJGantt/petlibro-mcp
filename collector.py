@@ -363,6 +363,7 @@ class Upkeep:
         # A slot whose grace had not run out at the start is still judged: the feeder's own log, read
         # first, says whether it was fed, so a restart just after a slot does not skip its check.
         self.since = datetime.now() - timedelta(seconds=MISSED_GRACE_S)
+        self.looked_back = False  # `since` reaches back to the last mirror anyone wrote before this start
         self.schedule: list = []
         self.reported_missed = None
         self.reported_no_schedule = False
@@ -382,7 +383,22 @@ class Upkeep:
             return True
         return (datetime.now(timezone.utc) - at).total_seconds() > TAKEOVER_S
 
+    def look_back(self) -> None:
+        """Judge slots from the last mirror before this start, not just from the start: a slot that passed
+        while no collector was running was judged by nobody. Must run before this process mirrors."""
+        try:
+            stamp = fc.mirrored_at()
+        except Exception as e:  # noqa: BLE001 — slots since the start are still judged
+            self.mirror.fail(e)
+            return
+        self.looked_back = True
+        if stamp:
+            at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            self.since = min(self.since, datetime.fromtimestamp(at.timestamp()))
+
     def run(self, fed: bool) -> None:
+        if not self.looked_back:
+            self.look_back()
         due = self.last is None or time.monotonic() - self.last >= MIRROR_EVERY_S
         fresh = True   # the primary judges slots on every pass; the fallback only on a read it just made
         if not (fed or due):
