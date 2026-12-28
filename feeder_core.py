@@ -185,6 +185,11 @@ class NotSent(ConnectionError):
 # motor was seen running gets longer. Both fit inside the 75s the data MCP and the hub wait for an answer.
 CONFIRM_S = 36
 CONFIRM_RUNNING_S = 50
+# A feed already running is waited out before the baseline is read, this long at most, and its log entry is
+# given SETTLE_S to be written. The whole call stays inside FEED_BUDGET_S whatever it waited for.
+STANDBY_WAIT_S = 30
+SETTLE_S = 3
+FEED_BUDGET_S = 70
 
 
 def _baseline(d) -> dict:
@@ -195,6 +200,24 @@ def _baseline(d) -> dict:
         if DP_LAST_FEED in dps:
             return dps
     return {}
+
+
+def _idle_baseline(d) -> dict:
+    """_baseline, read with the motor at rest. Read during another feed, that feed's log entry would arrive
+    after it and pass for the new one's."""
+    began, ran = time.monotonic(), False
+    while True:
+        dps = _baseline(d)
+        if dps.get(DP_MOTOR) == "feeding":
+            if time.monotonic() - began > STANDBY_WAIT_S:
+                raise NotSent("the feeder was still dispensing another feed, so no feed was sent")
+            ran = True
+            time.sleep(1.5)
+        elif ran and dps:
+            ran = False
+            time.sleep(SETTLE_S)
+        else:
+            return dps
 
 
 def _connected() -> tinytuya.Device:
@@ -214,13 +237,14 @@ def feed(portions: int = 1) -> dict:
     The command is sent once. tinytuya re-sends a payload whose answer times out, up to
     socketRetryLimit times, and the feeder does not dedupe, so a slow answer would dispense twice; the
     limit is 0 for the send, and the log says whether it arrived."""
+    began = time.monotonic()
     d = _connected()
     try:
-        dps = _baseline(d)
+        dps = _idle_baseline(d)
         if not dps and rediscover():   # address moved: reconnect before writing the feed datapoint
             d.close()
             d = _connected()
-            dps = _baseline(d)
+            dps = _idle_baseline(d)
         if not dps:
             raise NotSent("the feeder did not answer with its last feed, so no feed was sent")
         before = parse_last_feed(dps).get("time", 0)
@@ -229,7 +253,8 @@ def feed(portions: int = 1) -> dict:
         d.set_socketRetryLimit(1)
         started = isinstance(resp, dict) and (resp.get("dps") or {}).get(DP_MOTOR) == "feeding"
         sent = time.monotonic()
-        while time.monotonic() - sent < (CONFIRM_RUNNING_S if started else CONFIRM_S):
+        while (time.monotonic() - sent < (CONFIRM_RUNNING_S if started else CONFIRM_S)
+               and time.monotonic() - began < FEED_BUDGET_S):
             time.sleep(1.5)
             dps = (d.status() or {}).get("dps") or {}
             if dps.get(DP_MOTOR) == "feeding":

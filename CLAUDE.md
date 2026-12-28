@@ -88,7 +88,13 @@ to a collector that died holding it: either collector closes it as failed and re
 dispenses it, since it may already have been. A command older than `MAX_AGE_S` is failed instead of
 dispensed, so a feed queued while both are down never lands hours later on top of the next one. A command
 the Pi first sees more than `LATE_S` after it was written came by the backstop poll, not realtime, and
-is reported, since a deaf subscription otherwise looks healthy. A
+is reported, since a deaf subscription otherwise looks healthy; only the time the loop sat idle counts.
+
+One feed holds a collector for up to a minute, so a second command asked for meanwhile is older than
+`FEED_DEFER_S` with the Pi perfectly well. The fallback therefore leaves every command alone while another
+collector's claim is open (`primary_busy`): for `BUSY_S` from first seeing it, after which its holder has died,
+plus `BUSY_GRACE_S`. `feed()` also waits for the motor to rest before reading its baseline, since the entry of a
+feed still running would otherwise confirm the new one. A
 restart of the Pi's unit is needed after pulling a collector change (`sudo systemctl restart
 petlibro-collector`); launchd `kickstart -k` for the Mac's.
 

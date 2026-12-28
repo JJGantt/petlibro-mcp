@@ -47,6 +47,11 @@ MAX_AGE_S = 600
 # found by the backstop poll, which means the subscription missed it: reported, since a deaf channel
 # looks healthy otherwise.
 LATE_S = 20
+# A feed holds the primary for up to a minute, and a command asked for meanwhile is the primary's next. So the
+# fallback leaves every command alone while another collector's claim is open, for BUSY_S from first seeing
+# that claim (longer, and whoever holds it has died), and for BUSY_GRACE_S after, while the primary comes round.
+BUSY_S = 60
+BUSY_GRACE_S = 15
 # Every Mac wake starts with a few seconds of failed lookups and connects, and the loop retries on its
 # own, so a link failure (DNS, refused, reset, timeout, 5xx) is a warning until it has lasted this long
 # straight; then it is reported once for the streak. Anything else is reported at once.
@@ -283,6 +288,24 @@ def _age_s(c: dict) -> float:
     return (datetime.now(timezone.utc) - created).total_seconds()
 
 
+_claims_seen: dict = {}            # the fallback: other collectors' open claims -> monotonic time first seen
+_last_busy = float("-inf")         # the fallback: monotonic time another collector was last seen feeding
+_free_since = float("-inf")        # monotonic time the loop last went idle
+_left_waiting = False              # a command was left for the primary: look again soon
+
+
+def primary_busy(rows: list) -> bool:
+    """Whether another collector is feeding, or was until a moment ago."""
+    global _last_busy
+    now = time.monotonic()
+    held = {r["id"] for r in rows if r.get("claimed_by") and r["claimed_by"] != CLAIMANT}
+    for gone in set(_claims_seen) - held:
+        del _claims_seen[gone]
+    if any(now - _claims_seen.setdefault(i, now) < BUSY_S for i in held):
+        _last_busy = now
+    return now - _last_busy < BUSY_GRACE_S
+
+
 _unmarked: dict = {}   # command id -> (status, result) whose row could not be written yet
 
 
@@ -300,10 +323,15 @@ def finish(cmd_id: str, status: str, result: str) -> None:
 
 def process_commands() -> bool:
     """Claim and execute pending feed commands. Returns True if this collector fed at least once."""
-    fed = False
+    global _left_waiting
+    fed = _left_waiting = False
+    began = time.monotonic()
+    idle = began - _free_since
     for cmd_id, (status, result) in list(_unmarked.items()):
         finish(cmd_id, status, result)
-    for c in fc.fetch_pending_commands():
+    rows = fc.fetch_pending_commands()
+    busy = bool(FEED_DEFER_S) and primary_busy(rows)
+    for c in rows:
         age = _age_s(c)
         if c.get("claimed_by"):
             # Someone's already: never dispensed again, only closed once whoever took it is plainly gone.
@@ -312,7 +340,8 @@ def process_commands() -> bool:
                 ops.report(f"feed command {c['id']} was claimed by {c['claimed_by']} and never finished; "
                            "it may or may not have been dispensed")
             continue
-        if age < FEED_DEFER_S:
+        if age < FEED_DEFER_S or busy:
+            _left_waiting = True
             continue   # the Pi's to take; the next pass looks again
         if not fc.claim_command(c["id"], CLAIMANT):
             continue   # another collector has it
@@ -320,8 +349,10 @@ def process_commands() -> bool:
             finish(c["id"], "failed", f"expired: {int(age)}s old when claimed")
             ops.report(f"feed command {c['id']} expired unanswered after {int(age)}s; not dispensed")
             continue
-        if not FEED_DEFER_S and age > LATE_S:
-            ops.report(f"feed command {c['id']} reached the collector {int(age)}s late: realtime missed it, the backstop poll found it")
+        # Only the time this loop sat idle counts: a command asked for during a feed waits for it to end.
+        late = min(age - (time.monotonic() - began), idle)
+        if not FEED_DEFER_S and late > LATE_S:
+            ops.report(f"feed command {c['id']} reached the collector {int(late)}s late: realtime missed it, the backstop poll found it")
         if FEED_DEFER_S:
             ops.report(f"feed command {c['id']} unclaimed after {int(age)}s: dispensing from the {MACHINE}, the Pi is not")
         if c.get("action") != "feed":
@@ -502,6 +533,7 @@ def main():
         threading.Thread(target=_feed_listener, daemon=True).start()
     upkeep = Upkeep()
     loop = LinkStreak("loop")
+    global _free_since
     while True:
         try:
             upkeep.run(process_commands())
@@ -509,7 +541,8 @@ def main():
         except Exception as e:  # noqa: BLE001 — never let the loop die
             loop.fail(e)
         ops.beat(POLL_BACKSTOP_S)
-        if _wake.wait(POLL_BACKSTOP_S if _rt_healthy else POLL_DEGRADED_S) and FEED_DEFER_S:
+        _free_since = time.monotonic()
+        if _wake.wait(POLL_BACKSTOP_S if _rt_healthy and not _left_waiting else POLL_DEGRADED_S) and FEED_DEFER_S:
             time.sleep(FEED_DEFER_S)   # give the Pi its head start on the command that woke us
         _wake.clear()
 

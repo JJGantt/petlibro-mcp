@@ -23,6 +23,15 @@ def row(age_s, id="c1", portions=1):
 class ProcessCommands(unittest.TestCase):
     def setUp(self):
         self.mark_fails = 0
+        self.mono = 10_000.0
+        for name, value in (("_claims_seen", {}), ("_last_busy", float("-inf")), ("_free_since", float("-inf")),
+                            ("_left_waiting", False)):
+            p = mock.patch.object(collector, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(collector.time, "monotonic", lambda: self.mono)
+        p.start()
+        self.addCleanup(p.stop)
         collector._unmarked.clear()
         self.addCleanup(collector._unmarked.clear)
 
@@ -64,6 +73,43 @@ class ProcessCommands(unittest.TestCase):
         self.assertTrue(self.run_with([row(9)], defer=8))
         self.feed.assert_called_once()
         self.assertTrue(any("the Pi is not" in r for r in self.reports))
+
+    def test_the_fallback_leaves_a_second_command_while_the_pi_is_still_feeding_the_first(self):
+        for at in (0, 5, 40):                    # the Pi's feed of c1 takes 45 s; c2 was asked for during it
+            self.mono = 10_000.0 + at
+            self.assertFalse(self.run_with([{**row(10 + at), "claimed_by": "pi"}, row(6 + at, id="c2")], defer=5))
+            self.assertEqual((self.feed.call_count, self.reports), (0, []))
+            self.assertTrue(collector._left_waiting)
+        self.mono += 6                           # c1 has ended; the Pi is coming round to c2
+        self.assertFalse(self.run_with([row(52, id="c2")], defer=5))
+        self.assertEqual(self.reports, [])
+        self.mono += collector.BUSY_GRACE_S      # and never did
+        self.assertTrue(self.run_with([row(67, id="c2")], defer=5))
+        self.assertEqual(self.marks, [("c2", "done")])
+
+    def test_a_pi_that_dies_mid_feed_still_has_its_next_command_taken(self):
+        fed_at = None
+        for at in range(0, 200, 5):
+            self.mono = 10_000.0 + at
+            if self.run_with([{**row(10 + at), "claimed_by": "pi"}, row(6 + at, id="c2")], defer=5):
+                fed_at = at
+                break
+        self.assertEqual(self.marks, [("c2", "done")])
+        self.assertLessEqual(fed_at, collector.BUSY_S + collector.BUSY_GRACE_S)
+        self.assertTrue(any("the Pi is not" in r for r in self.reports))
+
+    def test_a_command_the_primary_found_after_its_own_feed_is_not_late(self):
+        collector._free_since = self.mono        # it went idle a moment ago: a feed just ended
+        self.assertTrue(self.run_with([row(45)]))
+        self.assertEqual(self.reports, [])
+
+    def test_a_command_that_waited_behind_another_in_one_pass_is_not_late(self):
+        def slow(_n):
+            self.mono += 45
+            return {"confirmed": True, "portions": 1}
+        with mock.patch.object(collector, "_age_s", lambda c: 1 + self.mono - 10_000.0):
+            self.run_with([row(1), row(1, id="c2")], raises=slow)
+        self.assertEqual((self.marks, self.reports), ([("c1", "done"), ("c2", "done")], []))
 
     def test_lost_claim_never_feeds(self):
         self.assertFalse(self.run_with([row(9)], claim=False))

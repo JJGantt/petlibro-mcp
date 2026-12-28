@@ -23,7 +23,8 @@ class Feeder:
     """`logs_at`: seconds after the command when the log shows it (None: never). `motor`: whether the
     motor is seen running. `reads`: False to answer no status at all."""
 
-    def __init__(self, logs_at=25, motor=True, given=1, reads=True, before=True):
+    def __init__(self, logs_at=25, motor=True, given=1, reads=True, before=True, other_ends=None):
+        self.other_ends = other_ends      # another feed is running until then, logged a second after it
         self.t, self.logs_at, self.motor, self.given = 0.0, logs_at, motor, given
         self.reads, self.before = reads, before
         self.sent, self.sent_at, self.limit, self.limit_at_send = [], None, 1, None
@@ -40,6 +41,11 @@ class Feeder:
         dps = {"241": "full"}
         if self.before:
             dps[fc.DP_LAST_FEED] = json.dumps({"value": 1, "time": OLD})
+        if self.other_ends is not None:
+            if self.t < self.other_ends:
+                dps[fc.DP_MOTOR] = "feeding"
+            elif self.t >= self.other_ends + 1:
+                dps[fc.DP_LAST_FEED] = json.dumps({"value": 1, "time": OLD + 100})
         if self.sent_at is not None:
             if self.motor:
                 dps[fc.DP_MOTOR] = "feeding"
@@ -84,6 +90,24 @@ class Feed(unittest.TestCase):
         self.assertFalse(res["confirmed"])
         self.assertTrue(res["started"])
         self.assertLess(f.t, 60)      # inside the 75 s the callers wait
+
+    def test_a_feed_already_running_is_waited_out_and_never_passes_for_this_one(self):
+        f = Feeder(other_ends=20)
+        self.assertEqual(self.feed(f)["fed_at"], OLD + 500)
+        self.assertGreater(f.sent_at, 21)
+        f = Feeder(other_ends=20, logs_at=None, motor=False)
+        self.assertFalse(self.feed(f)["confirmed"])
+
+    def test_a_motor_that_never_rests_gets_no_feed(self):
+        f = Feeder(other_ends=10_000)
+        with self.assertRaises(fc.NotSent):
+            self.feed(f)
+        self.assertEqual(f.sent, [])
+
+    def test_waiting_for_another_feed_still_answers_inside_the_callers_wait(self):
+        f = Feeder(other_ends=29, logs_at=None)
+        self.assertFalse(self.feed(f)["confirmed"])
+        self.assertLess(f.t, 75)
 
     def test_a_slow_cycle_seen_running_is_waited_for(self):
         self.assertTrue(self.feed(Feeder(logs_at=45))["confirmed"])
